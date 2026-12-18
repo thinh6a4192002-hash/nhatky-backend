@@ -554,8 +554,10 @@ def upload_file_to_drive(
         KeyError,
     ) as error:
         raise DriveHelperError(f"Google Drive upload failed: {error}") from error
-    def get_drive_service_for_unit(unit_code: str):
-        from drive_db import get_unit_refresh_token
+
+
+def get_drive_service_for_unit(unit_code: str):
+    from drive_db import get_unit_refresh_token
 
     unit = (unit_code or "").strip().lower()
     refresh_token = get_unit_refresh_token(unit)
