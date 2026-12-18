@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+nhatky-mobile/node_modules/
+nhatky-mobile/android/
+*.pyc
+token.json
+credentials.json
+credentials.json.json
+client_secret*.json
+accounts_test.json
+personnel_data.json
+gan_media_test.json
+unit_data/
+.env

@@ -1,0 +1,9 @@
+{
+  "appId": "vn.c16e5.nhatky",
+  "appName": "Nhat Ky Quan Ngu",
+  "webDir": "dist",
+  "server": {
+    "url": "https://teachers-jail-none-pricing.trycloudflare.com",
+    "cleartext": false
+  }
+}
