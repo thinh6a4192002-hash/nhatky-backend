@@ -751,8 +751,7 @@ AUTH_PAGE = """<!doctype html>
 """ + UNIT_TOPBAR_HTML + """
   {% if page == "login" %}
     <h1>Đăng nhập</h1>
-    <p class="muted">Tài khoản mẫu: <strong>c16</strong> / mật khẩu: <strong>adminC16</strong></p>
-    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+        {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <form method="post" action="{{ url_for('login') }}">
       <label for="username">Tài khoản</label>
       <input id="username" name="username" autocomplete="username" required>
