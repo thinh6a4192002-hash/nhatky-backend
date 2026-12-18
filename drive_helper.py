@@ -554,3 +554,28 @@ def upload_file_to_drive(
         KeyError,
     ) as error:
         raise DriveHelperError(f"Google Drive upload failed: {error}") from error
+    def get_drive_service_for_unit(unit_code: str):
+        from drive_db import get_unit_refresh_token
+
+    unit = (unit_code or "").strip().lower()
+    refresh_token = get_unit_refresh_token(unit)
+    if not refresh_token:
+        raise DriveHelperError(
+            f"Đơn vị '{unit}' chưa liên kết Google Drive. Hãy vào /drive/connect."
+        )
+
+    client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+    client_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        raise DriveHelperError("Thiếu GOOGLE_OAUTH_CLIENT_ID hoặc GOOGLE_OAUTH_CLIENT_SECRET.")
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=DRIVE_SCOPES,
+    )
+    credentials.refresh(Request())
+    return build("drive", "v3", credentials=credentials, cache_discovery=False)

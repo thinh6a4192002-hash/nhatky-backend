@@ -19,8 +19,9 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
+import requests
 from flask import (
     Flask,
     abort,
@@ -43,6 +44,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from googleapiclient.errors import HttpError
 
+from drive_db import save_unit_refresh_token
 from excel_importer import (
     ALL_STATUSES,
     DEPARTED_STATUSES,
@@ -57,6 +59,7 @@ from drive_helper import (
     find_existing_folder_path,
     find_or_create_folder_path,
     get_drive_service,
+    get_drive_service_for_unit,
     move_member_folder,
     move_member_to_departed_folder,
     sanitize_folder_name,
@@ -79,6 +82,7 @@ UNIT_DATA_LOCK = threading.RLock()
 DRIVE_CACHE_TTL_SECONDS = 300
 DRIVE_CACHE_LOCK = threading.RLock()
 DRIVE_SERVICE_CACHE = {"service": None, "expires_at": 0.0}
+DRIVE_SERVICE_CACHE_BY_UNIT = {}
 DRIVE_FOLDER_CACHE = {}
 DRIVE_FOLDER_CACHE_EXPIRES_AT = {}
 DRIVE_CACHE_GENERATION = {}
@@ -91,10 +95,14 @@ UNIT_CODE_PATTERN = re.compile(
     r"e[1-9][0-9]{0,2}(?:f[1-9][0-9]{0,2})?$"
 )
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
+GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 
 def _load_flask_secret_key():
-    configured_secret = os.environ.get("FLASK_SECRET_KEY", "").strip()
+    configured_secret = (
+        os.environ.get("SECRET_KEY", "").strip()
+        or os.environ.get("FLASK_SECRET_KEY", "").strip()
+    )
     if configured_secret:
         return configured_secret
 
@@ -109,11 +117,11 @@ def _load_flask_secret_key():
             configured_secret = secret_file.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError) as error:
         raise RuntimeError(
-            "Không thể đọc hoặc tạo khóa phiên ổn định; hãy cấu hình FLASK_SECRET_KEY."
+            "Không thể đọc hoặc tạo khóa phiên ổn định; hãy cấu hình SECRET_KEY hoặc FLASK_SECRET_KEY."
         ) from error
     if not configured_secret:
         raise RuntimeError(
-            "Khóa phiên trống; hãy cấu hình FLASK_SECRET_KEY hoặc kiểm tra file khóa."
+            "Khóa phiên trống; hãy cấu hình SECRET_KEY hoặc FLASK_SECRET_KEY."
         )
     return configured_secret
 
@@ -155,6 +163,7 @@ PERSONNEL_FIELDS = (
 
 class DriveExportSelectionError(ValueError):
     pass
+
 
 SAMPLE_PEOPLE = [
     "Nguyễn Văn An",
@@ -803,6 +812,9 @@ AUTH_PAGE = """<!doctype html>
     <form method="post" action="{{ url_for('logout') }}"><button class="secondary" type="submit">Đăng xuất</button></form>
   {% elif page == "options" %}
     <h1>Tùy chọn (Option)</h1>
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <p class="{{ 'error' if category == 'error' else 'success' }}" role="status">{{ message }}</p>
+    {% endfor %}
     {% if success %}<p class="success" role="status">{{ success }}</p>{% endif %}
     {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <p>Mã đơn vị hiện tại: <strong>{{ current_unit_code }}</strong></p>
@@ -818,6 +830,7 @@ AUTH_PAGE = """<!doctype html>
       <input id="drive_root_id" name="drive_root_id" value="{{ drive_root_id }}">
       <button type="submit">Lưu thay đổi</button>
     </form>
+    <a class="link-button" href="{{ url_for('drive_connect') }}">Liên kết Gmail Google Drive cho đơn vị</a>
     <a class="link-button secondary" href="{{ url_for('index') }}">Quay lại</a>
   {% endif %}
 </main>
@@ -2019,42 +2032,63 @@ def _move_members_to_new_groups(account, transitions):
     return moved_count, failures
 
 
+def _resolve_unit_drive_service(unit_code):
+    code = _normalize_unit_code(unit_code)
+    try:
+        return get_drive_service_for_unit(code)
+    except DriveHelperError as oauth_error:
+        try:
+            return get_drive_service()
+        except DriveHelperError:
+            raise oauth_error
+
+
 def _get_cached_drive_resources(unit_code):
     global DRIVE_FOLDER_CACHE_EXPIRES_AT, DRIVE_CACHE_GENERATION
     code = _normalize_unit_code(unit_code)
     with DRIVE_CACHE_LOCK:
         now = time.monotonic()
-        if DRIVE_SERVICE_CACHE["service"] is not None and (
-            DRIVE_SERVICE_CACHE["expires_at"] <= now
-        ):
-            DRIVE_SERVICE_CACHE["service"] = None
-            DRIVE_FOLDER_CACHE.clear()
-            DRIVE_FOLDER_CACHE_EXPIRES_AT.clear()
-            for cached_unit in list(DRIVE_CACHE_GENERATION):
-                DRIVE_CACHE_GENERATION[cached_unit] += 1
-        if DRIVE_SERVICE_CACHE["service"] is None:
-            DRIVE_SERVICE_CACHE["service"] = get_drive_service()
-            DRIVE_SERVICE_CACHE["expires_at"] = now + DRIVE_CACHE_TTL_SECONDS
-        if DRIVE_FOLDER_CACHE_EXPIRES_AT.get(code, 0.0) <= now:
+        entry = DRIVE_SERVICE_CACHE_BY_UNIT.get(code)
+        if entry is None or entry["expires_at"] <= now:
+            service = _resolve_unit_drive_service(code)
+            entry = {
+                "service": service,
+                "expires_at": now + DRIVE_CACHE_TTL_SECONDS,
+            }
+            DRIVE_SERVICE_CACHE_BY_UNIT[code] = entry
             DRIVE_FOLDER_CACHE[code] = {}
             DRIVE_FOLDER_CACHE_EXPIRES_AT[code] = now + DRIVE_CACHE_TTL_SECONDS
             DRIVE_CACHE_GENERATION[code] = DRIVE_CACHE_GENERATION.get(code, 0) + 1
+        elif DRIVE_FOLDER_CACHE_EXPIRES_AT.get(code, 0.0) <= now:
+            DRIVE_FOLDER_CACHE[code] = {}
+            DRIVE_FOLDER_CACHE_EXPIRES_AT[code] = now + DRIVE_CACHE_TTL_SECONDS
+            DRIVE_CACHE_GENERATION[code] = DRIVE_CACHE_GENERATION.get(code, 0) + 1
+        DRIVE_SERVICE_CACHE["service"] = entry["service"]
+        DRIVE_SERVICE_CACHE["expires_at"] = entry["expires_at"]
         return (
-            DRIVE_SERVICE_CACHE["service"],
+            entry["service"],
             dict(DRIVE_FOLDER_CACHE.get(code, {})),
             DRIVE_CACHE_GENERATION[code],
         )
 
 
-def _invalidate_drive_cache():
+def _invalidate_drive_cache(unit_code=None):
     global DRIVE_FOLDER_CACHE_EXPIRES_AT, DRIVE_CACHE_GENERATION
     with DRIVE_CACHE_LOCK:
-        DRIVE_SERVICE_CACHE["service"] = None
-        DRIVE_SERVICE_CACHE["expires_at"] = 0.0
-        DRIVE_FOLDER_CACHE.clear()
-        DRIVE_FOLDER_CACHE_EXPIRES_AT.clear()
-        for cached_unit in list(DRIVE_CACHE_GENERATION):
-            DRIVE_CACHE_GENERATION[cached_unit] += 1
+        if unit_code is None:
+            DRIVE_SERVICE_CACHE["service"] = None
+            DRIVE_SERVICE_CACHE["expires_at"] = 0.0
+            DRIVE_SERVICE_CACHE_BY_UNIT.clear()
+            DRIVE_FOLDER_CACHE.clear()
+            DRIVE_FOLDER_CACHE_EXPIRES_AT.clear()
+            for cached_unit in list(DRIVE_CACHE_GENERATION):
+                DRIVE_CACHE_GENERATION[cached_unit] += 1
+        else:
+            code = _normalize_unit_code(unit_code)
+            DRIVE_SERVICE_CACHE_BY_UNIT.pop(code, None)
+            DRIVE_FOLDER_CACHE.pop(code, None)
+            DRIVE_FOLDER_CACHE_EXPIRES_AT.pop(code, None)
+            DRIVE_CACHE_GENERATION[code] = DRIVE_CACHE_GENERATION.get(code, 0) + 1
 
 
 def _save_drive_folder_cache(unit_code, folder_cache, generation):
@@ -2687,7 +2721,7 @@ def _upload_drive_media_with_retry(
     except (DriveHelperError, HttpError, OSError, ValueError) as error:
         if not _should_invalidate_drive_cache(error):
             raise
-        _invalidate_drive_cache()
+        _invalidate_drive_cache(unit_code)
         drive_service, folder_cache, generation = _get_cached_drive_resources(
             unit_code
         )
@@ -3243,6 +3277,79 @@ def options():
     )
 
 
+@app.get("/drive/connect")
+def drive_connect():
+    account = signed_in_account()
+    if account is None:
+        return redirect(url_for("login"))
+    unit_code = _stored_unit_code(account.get("unit_code")) or _stored_unit_code(
+        session.get("unit_code")
+    )
+    if not unit_code:
+        return "Vui lòng khai báo mã đơn vị trước khi liên kết Google Drive.", 400
+
+    client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    redirect_uri = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "").strip()
+    if not client_id or not redirect_uri:
+        return "Thiếu GOOGLE_OAUTH_CLIENT_ID hoặc GOOGLE_OAUTH_REDIRECT_URI.", 500
+
+    state = secrets.token_urlsafe(16)
+    session["oauth_state"] = state
+    session["oauth_unit_code"] = unit_code
+
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": GOOGLE_DRIVE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params))
+
+
+@app.get("/oauth/callback")
+def oauth_callback():
+    if request.args.get("state") != session.get("oauth_state"):
+        return "State OAuth không hợp lệ.", 400
+
+    unit_code = _stored_unit_code(session.get("oauth_unit_code"))
+    code = request.args.get("code")
+    if not unit_code or not code:
+        return "Thiếu mã xác thực hoặc mã đơn vị.", 400
+
+    client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    redirect_uri = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "").strip()
+    if not client_id or not client_secret or not redirect_uri:
+        return "Thiếu cấu hình Google OAuth trên máy chủ.", 500
+
+    resp = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        },
+        timeout=20,
+    )
+    token_data = resp.json() if resp.ok else {}
+    refresh_token = token_data.get("refresh_token")
+    if not refresh_token:
+        return (
+            "Google không trả về refresh_token. Hãy gỡ quyền ứng dụng ở tài khoản Google rồi thử lại.",
+            400,
+        )
+
+    save_unit_refresh_token(unit_code=unit_code, refresh_token=refresh_token)
+    _invalidate_drive_cache(unit_code)
+    flash(f"Đã liên kết Google Drive cho đơn vị {unit_code}.", "success")
+    return redirect(url_for("options"))
+
+
 @app.post("/logout")
 def logout():
     session.clear()
@@ -3377,7 +3484,7 @@ def assign_media():
                         error,
                     )
                     if _should_invalidate_drive_cache(error):
-                        _invalidate_drive_cache()
+                        _invalidate_drive_cache(unit_code)
                         try:
                             drive_service, folder_cache, cache_generation = (
                                 _get_cached_drive_resources(unit_code)
