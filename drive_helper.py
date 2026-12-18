@@ -150,6 +150,35 @@ def get_drive_service():
         raise DriveHelperError(f"Google Drive authentication failed: {error}") from error
 
 
+def _is_folder_alive(service, folder_id):
+    if not folder_id:
+        return False
+    try:
+        meta = service.files().get(
+            fileId=folder_id,
+            fields="id, trashed",
+            supportsAllDrives=True,
+        ).execute()
+        return not meta.get("trashed", False)
+    except HttpError as error:
+        if error.resp is not None and error.resp.status == 404:
+            return False
+        raise
+
+
+def _invalidate_folder_path_cache(cache, folder_path):
+    if not cache:
+        return
+    safe_parts = [sanitize_folder_name(p) for p in folder_path]
+    keys_to_drop = [
+        key
+        for key in cache
+        if isinstance(key, tuple) and len(key) == 2 and key[1] in safe_parts
+    ]
+    for key in keys_to_drop:
+        cache.pop(key, None)
+
+
 def _find_existing_folder(service, safe_name, parent_id="root"):
     escaped_name = safe_name.replace("\\", "\\\\").replace("'", "\\'")
     query = (
@@ -185,6 +214,9 @@ def find_existing_folder_path(service, folder_path, folder_cache=None):
         safe_name = sanitize_folder_name(folder_name)
         cache_key = (parent_id, safe_name)
         folder_id = cache.get(cache_key)
+        if folder_id is not None and not _is_folder_alive(service, folder_id):
+            cache.pop(cache_key, None)
+            folder_id = None
         if folder_id is None:
             folder_id = _find_existing_folder(service, safe_name, parent_id)
             if folder_id is None:
@@ -252,8 +284,12 @@ def find_or_create_folder(service, folder_name, parent_id="root", folder_cache=N
     safe_name = sanitize_folder_name(folder_name)
     cache = folder_cache if folder_cache is not None else {}
     cache_key = (parent_id, safe_name)
-    if cache_key in cache:
-        return cache[cache_key]
+
+    cached_id = cache.get(cache_key)
+    if cached_id:
+        if _is_folder_alive(service, cached_id):
+            return cached_id
+        cache.pop(cache_key, None)
 
     existing_id = _find_existing_folder(service, safe_name, parent_id=parent_id)
     if existing_id:
@@ -456,22 +492,38 @@ def upload_file_to_drive(
         unit_code, trung_doi, khau_tieu_doi, member_name, departed=departed
     )
     drive_service = service or get_drive_service()
+    cache = folder_cache if folder_cache is not None else {}
 
     try:
         folder_id, safe_path = find_or_create_folder_path(
-            drive_service, folder_path, folder_cache=folder_cache
+            drive_service, folder_path, folder_cache=cache
         )
         media_type = mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
-        with media_path.open("rb") as media_stream:
-            media_body = MediaIoBaseUpload(
-                media_stream, mimetype=media_type, resumable=True
-            )
-            uploaded = drive_service.files().create(
-                body={"name": media_path.name, "parents": [folder_id]},
-                media_body=media_body,
-                fields="id, name, webViewLink",
-                supportsAllDrives=True,
-            ).execute()
+
+        def _do_upload(target_folder_id):
+            with media_path.open("rb") as media_stream:
+                media_body = MediaIoBaseUpload(
+                    media_stream, mimetype=media_type, resumable=True
+                )
+                return drive_service.files().create(
+                    body={"name": media_path.name, "parents": [target_folder_id]},
+                    media_body=media_body,
+                    fields="id, name, webViewLink",
+                    supportsAllDrives=True,
+                ).execute()
+
+        try:
+            uploaded = _do_upload(folder_id)
+        except HttpError as error:
+            if error.resp is not None and error.resp.status == 404:
+                _invalidate_folder_path_cache(cache, folder_path)
+                folder_id, safe_path = find_or_create_folder_path(
+                    drive_service, folder_path, folder_cache=cache
+                )
+                uploaded = _do_upload(folder_id)
+            else:
+                raise
+
         file_id = uploaded.get("id")
         web_view_link = uploaded.get("webViewLink")
         if not file_id:
