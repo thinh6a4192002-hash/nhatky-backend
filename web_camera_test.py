@@ -1111,6 +1111,8 @@ PAGE = """<!doctype html>
     .management-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
     .management-grid label, .bulk-field { display: block; margin-top: 9px; font-weight: 600; }
     .management-grid label input, .management-grid label select, .management-grid label textarea { display: block; margin-top: 4px; font-weight: 400; }
+    .checkbox-inline { display: flex !important; align-items: center; gap: 8px; margin-top: 10px !important; font-weight: 600 !important; }
+    .checkbox-inline input[type="checkbox"] { width: 18px; min-height: 18px; height: 18px; margin: 0; }
     .bulk-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
     .bulk-field > label { display: flex; align-items: center; gap: 6px; }
     .bulk-field > label input[type="checkbox"] { width: 18px; min-height: 18px; }
@@ -1118,6 +1120,7 @@ PAGE = """<!doctype html>
     .personnel-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
     .personnel-table td { padding: 7px 5px; border-bottom: 1px solid #e7ebf1; vertical-align: middle; }
     .personnel-table td:first-child { width: 34px; }
+    .personnel-table td.row-actions { white-space: nowrap; text-align: right; }
     .personnel-table input[type="checkbox"] { width: 18px; min-height: 18px; }
     .small-button { min-height: 32px !important; margin: 0 !important; padding: 4px 8px !important; }
     .form-actions { display: flex; gap: 8px; }
@@ -1292,6 +1295,14 @@ PAGE = """<!doctype html>
           <label>Số điện thoại<input id="field_sdt" name="sdt" type="tel"></label>
           <label>Ghi chú<textarea id="field_ghi_chu" name="ghi_chu"></textarea></label>
         </div>
+        <label class="checkbox-inline" id="overwriteDuplicateRow">
+          <input id="overwrite_duplicate" name="overwrite_duplicate" type="checkbox" value="1">
+          Nếu trùng họ tên trong đơn vị, ghi đè vào hồ sơ cũ (không tạo mã mới)
+        </label>
+        <label class="checkbox-inline" id="allowDuplicateRow">
+          <input id="allow_duplicate" name="allow_duplicate" type="checkbox" value="1">
+          Cho phép tạo hồ sơ mới dù trùng họ tên (chỉ dùng khi 2 người khác nhau)
+        </label>
         <div class="form-actions">
           <button type="submit">Lưu hồ sơ</button>
           <button id="cancelPersonForm" class="secondary" type="button">Hủy</button>
@@ -1300,7 +1311,7 @@ PAGE = """<!doctype html>
         </section>
 
         <section class="management" aria-label="Cập nhật nhiều hồ sơ">
-      <form method="post" action="{{ url_for('bulk_edit_personnel') }}">
+      <form id="bulkEditForm" method="post" action="{{ url_for('bulk_edit_personnel') }}">
         <h2>Cập nhật đồng loạt</h2>
         <p class="muted">Tích chọn hồ sơ cần sửa; đánh dấu từng trường muốn áp dụng. Giá trị trống sẽ xóa dữ liệu trường đó.</p>
         <div class="bulk-fields">
@@ -1335,7 +1346,10 @@ PAGE = """<!doctype html>
                 <tr>
                   <td><input type="checkbox" name="person_ids" value="{{ person.id }}" aria-label="Chọn {{ person.display_label }}"></td>
                   <td>{{ person.display_label }}<br><span class="muted">{{ person.trang_thai }}{% if person.ngay_roi_don_vi %} · Rời: {{ person.ngay_roi_don_vi }}{% endif %}</span></td>
-                  <td><button class="small-button edit-person" type="button" data-person-id="{{ person.id }}">Sửa</button></td>
+                  <td class="row-actions">
+                    <button class="small-button edit-person" type="button" data-person-id="{{ person.id }}">Sửa</button>
+                    <button class="small-button secondary delete-person" type="submit" form="deletePersonForm" name="person_id" value="{{ person.id }}" data-person-label="{{ person.display_label }}">Xóa</button>
+                  </td>
                 </tr>
               {% else %}
                 <tr><td colspan="3" class="muted">Chưa có hồ sơ.</td></tr>
@@ -1345,6 +1359,7 @@ PAGE = """<!doctype html>
         </div>
         <button type="submit">Áp dụng cho hồ sơ đã chọn</button>
       </form>
+      <form id="deletePersonForm" method="post" action="{{ url_for('delete_personnel') }}" hidden></form>
         </section>
       </div>
     </section>
@@ -1710,6 +1725,16 @@ PAGE = """<!doctype html>
 
   const personForm = document.getElementById("personForm");
   const personFields = {{ personnel_fields|tojson }};
+  const overwriteDuplicateRow = document.getElementById("overwriteDuplicateRow");
+  const allowDuplicateRow = document.getElementById("allowDuplicateRow");
+  const overwriteDuplicateInput = document.getElementById("overwrite_duplicate");
+  const allowDuplicateInput = document.getElementById("allow_duplicate");
+  overwriteDuplicateInput.addEventListener("change", () => {
+    if (overwriteDuplicateInput.checked) allowDuplicateInput.checked = false;
+  });
+  allowDuplicateInput.addEventListener("change", () => {
+    if (allowDuplicateInput.checked) overwriteDuplicateInput.checked = false;
+  });
   function formDate(value) {
     const match = String(value || "").match(/^(\\d{2})\\/(\\d{2})\\/(\\d{4})$/);
     if (match) return `${match[3]}-${match[2]}-${match[1]}`;
@@ -1719,6 +1744,9 @@ PAGE = """<!doctype html>
     personForm.reset();
     personForm.hidden = false;
     document.getElementById("person_id").value = person ? person.id : "";
+    const isEditing = Boolean(person);
+    overwriteDuplicateRow.hidden = isEditing;
+    allowDuplicateRow.hidden = isEditing;
     personFields.forEach(field => {
       const input = document.getElementById(`field_${field}`);
       if (!input) return;
@@ -1726,7 +1754,7 @@ PAGE = """<!doctype html>
         ? formDate(person && person[field])
         : (person && person[field]) || "";
     });
-    document.getElementById("showPersonForm").textContent = person
+    document.getElementById("showPersonForm").textContent = isEditing
       ? "Đang chỉnh sửa hồ sơ"
       : "Thêm mới hồ sơ";
     personForm.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1740,6 +1768,14 @@ PAGE = """<!doctype html>
     button.addEventListener("click", () => {
       const person = allPeople.find(item => item.id === button.dataset.personId);
       if (person) showPersonForm(person);
+    });
+  });
+  document.querySelectorAll(".delete-person").forEach(button => {
+    button.addEventListener("click", event => {
+      const label = button.dataset.personLabel || "hồ sơ này";
+      if (!window.confirm(`Xóa hồ sơ "${label}" khỏi danh sách? Thao tác này không xóa file trên Google Drive.`)) {
+        event.preventDefault();
+      }
     });
   });
 
@@ -2920,6 +2956,8 @@ def save_personnel():
     person_id = request.form.get("id", "").strip()
     name = request.form.get("ho_ten", "").strip()
     status = request.form.get("trang_thai", "").strip()
+    overwrite_duplicate = request.form.get("overwrite_duplicate") == "1"
+    allow_duplicate = request.form.get("allow_duplicate") == "1"
     if not name:
         flash("Họ và tên là bắt buộc.", "error")
         return redirect(url_for("index"))
@@ -2932,7 +2970,9 @@ def save_personnel():
         flash(str(error), "error")
         return redirect(url_for("index"))
 
-    transition = []
+    depart_transitions = []
+    group_transitions = []
+    overwritten_existing = False
     with PERSONNEL_LOCK:
         people = load_personnel(
             include_departed=True, unit_code=unit_code
@@ -2942,6 +2982,28 @@ def save_personnel():
             flash("Không tìm thấy hồ sơ cần chỉnh sửa.", "error")
             return redirect(url_for("index"))
 
+        if existing is None:
+            same_name_people = [
+                person
+                for person in people
+                if person["ho_ten"].casefold() == name.casefold()
+            ]
+            if same_name_people and overwrite_duplicate:
+                active_matches = [
+                    person for person in same_name_people if not person["da_roi_don_vi"]
+                ]
+                existing = active_matches[0] if active_matches else same_name_people[0]
+                person_id = existing["id"]
+                overwritten_existing = True
+            elif same_name_people and not allow_duplicate:
+                flash(
+                    f"Đã có hồ sơ trùng tên “{name}” trong đơn vị {unit_code}. "
+                    "Hãy tick “ghi đè vào hồ sơ cũ” để cập nhật đúng người, hoặc tick “Cho phép tạo hồ sơ mới” nếu là 2 người khác nhau.",
+                    "error",
+                )
+                return redirect(url_for("index"))
+
+        previous_snapshot = dict(existing) if existing else None
         updated = dict(existing or {})
         for field in PERSONNEL_FIELDS:
             if field == "ngay_roi_don_vi":
@@ -2960,22 +3022,27 @@ def save_personnel():
             for person in people
         ):
             updated["drive_folder_name"] = _unique_drive_folder_name(updated)
-        if (
-            existing
-            and status in DEPARTED_STATUSES
-            and existing["trang_thai"] not in DEPARTED_STATUSES
-        ):
-            transition.append(dict(existing))
+
         if existing:
+            if (
+                status in DEPARTED_STATUSES
+                and existing["trang_thai"] not in DEPARTED_STATUSES
+            ):
+                depart_transitions.append(dict(existing))
+            elif (
+                previous_snapshot.get("trung_doi") != updated.get("trung_doi")
+                or previous_snapshot.get("khau_tieu_doi") != updated.get("khau_tieu_doi")
+            ):
+                group_transitions.append((previous_snapshot, dict(updated)))
             people = [
-                updated if person["id"] == person_id else person for person in people
+                updated if person["id"] == existing["id"] else person for person in people
             ]
         else:
             people.append(updated)
         write_personnel_records(people, unit_code)
 
-    if transition:
-        failures = _move_members_to_departed(account, transition)
+    if depart_transitions:
+        failures = _move_members_to_departed(account, depart_transitions)
         if failures:
             flash(
                 "Đã cập nhật hồ sơ nhưng chưa chuyển được thư mục Drive: "
@@ -2987,8 +3054,48 @@ def save_personnel():
                 "Đã cập nhật trạng thái và chuyển thư mục sang Đã rời khỏi đơn vị.",
                 "success",
             )
+    elif group_transitions:
+        moved_count, move_failures = _move_members_to_new_groups(
+            account, group_transitions
+        )
+        if move_failures:
+            flash(
+                "Đã cập nhật hồ sơ nhưng có lỗi dời thư mục Drive: "
+                + "; ".join(move_failures),
+                "error",
+            )
+        else:
+            flash(
+                f"Đã cập nhật hồ sơ và dời {moved_count} thư mục Drive sang nhóm mới.",
+                "success",
+            )
+    elif overwritten_existing:
+        flash("Đã ghi đè vào hồ sơ cũ (giữ nguyên mã và media Drive).", "success")
     else:
         flash("Đã lưu hồ sơ.", "success")
+    return redirect(url_for("index"))
+
+
+@app.post("/personnel/delete")
+def delete_personnel():
+    account, response = _personnel_action_context()
+    if response is not None:
+        return response
+    unit_code = _session_unit_code(account)
+    person_id = request.form.get("person_id", "").strip()
+    if not person_id:
+        flash("Thiếu mã hồ sơ cần xóa.", "error")
+        return redirect(url_for("index"))
+
+    with PERSONNEL_LOCK:
+        people = load_personnel(include_departed=True, unit_code=unit_code)
+        remaining = [person for person in people if person["id"] != person_id]
+        if len(remaining) == len(people):
+            flash("Không tìm thấy hồ sơ cần xóa.", "error")
+            return redirect(url_for("index"))
+        write_personnel_records(remaining, unit_code)
+
+    flash("Đã xóa hồ sơ khỏi danh sách (không xóa file trên Drive).", "success")
     return redirect(url_for("index"))
 
 
@@ -3027,7 +3134,8 @@ def bulk_edit_personnel():
             flash(str(error), "error")
             return redirect(url_for("index"))
 
-    transitions = []
+    depart_transitions = []
+    group_transitions = []
     with PERSONNEL_LOCK:
         people = load_personnel(
             include_departed=True, unit_code=unit_code
@@ -3043,22 +3151,39 @@ def bulk_edit_personnel():
                 continue
             previous = dict(person)
             person.update(updates)
+            normalized = _normalize_personnel_record(person)
             if "trang_thai" in updates and updates["trang_thai"] in DEPARTED_STATUSES:
                 if previous["trang_thai"] not in DEPARTED_STATUSES:
-                    transitions.append(previous)
-            people[index] = _normalize_personnel_record(person)
+                    depart_transitions.append(previous)
+            elif (
+                previous.get("trung_doi") != normalized.get("trung_doi")
+                or previous.get("khau_tieu_doi") != normalized.get("khau_tieu_doi")
+            ):
+                group_transitions.append((previous, dict(normalized)))
+            people[index] = normalized
         write_personnel_records(people, unit_code)
 
-    failures = _move_members_to_departed(account, transitions) if transitions else []
+    depart_failures = (
+        _move_members_to_departed(account, depart_transitions)
+        if depart_transitions
+        else []
+    )
+    moved_count, group_failures = (
+        _move_members_to_new_groups(account, group_transitions)
+        if group_transitions
+        else (0, [])
+    )
+    failures = depart_failures + group_failures
     if failures:
         flash(
-            f"Đã sửa {len(selected_ids)} hồ sơ nhưng chưa chuyển được thư mục Drive: "
+            f"Đã sửa {len(selected_ids)} hồ sơ nhưng có lỗi chuyển thư mục Drive: "
             + "; ".join(failures),
             "error",
         )
-    elif transitions:
+    elif depart_transitions or moved_count:
         flash(
-            f"Đã sửa {len(selected_ids)} hồ sơ và chuyển {len(transitions)} thư mục Drive.",
+            f"Đã sửa {len(selected_ids)} hồ sơ, chuyển {len(depart_transitions)} hồ sơ rời đơn vị "
+            f"và dời {moved_count} thư mục Drive.",
             "success",
         )
     else:
