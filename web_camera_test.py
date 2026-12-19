@@ -2252,13 +2252,16 @@ def _get_drive_folder_web_view_link(service, folder_id):
 def _qr_label_font(size):
     font_candidates = [
         BASE_DIR / "fonts" / "arial.ttf",
+        BASE_DIR / "fonts" / "DejaVuSans.ttf",
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
         Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "arial.ttf",
         Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "segoeui.ttf",
     ]
     for font_path in font_candidates:
         if font_path.is_file():
             return ImageFont.truetype(str(font_path), size=size)
-    raise OSError("Không tìm thấy font TrueType để vẽ nhãn mã QR.")
+    return ImageFont.load_default()
 
 
 def _make_labeled_qr_png(link, person_name, unit_name):
