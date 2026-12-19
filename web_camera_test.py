@@ -1087,12 +1087,13 @@ PAGE = """<!doctype html>
     .action-grid-2x2 form button { width: 100%; height: 100%; }
     .capture-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     .capture-button, .submit-button {
-      display: flex; min-height: 62px; align-items: center; justify-content: center;
+      position: relative; display: flex; min-height: 62px; align-items: center; justify-content: center;
       border: 0; border-radius: 14px; color: white; font: inherit; font-size: 1.05rem;
       font-weight: 700; text-align: center; cursor: pointer; touch-action: manipulation;
     }
     .capture-button { background: #1769d2; }
     .capture-button.video { background: #b52e42; }
+    .capture-button.library { grid-column: 1 / -1; background: #2f5d3a; min-height: 54px; font-size: 1rem; }
     .capture-button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
     #videoPreview, #imagePreview { display: none; width: 100%; max-height: 55vh; margin-top: 16px; border-radius: 14px; background: #111; object-fit: contain; }
     section { margin-top: 22px; }
@@ -1185,6 +1186,7 @@ PAGE = """<!doctype html>
         padding-right: 4px; padding-left: 4px; font-size: .875rem;
       }
       .capture-actions { grid-template-columns: 1fr; }
+      .capture-button.library { grid-column: auto; }
     }
   </style>
 </head>
@@ -1367,11 +1369,15 @@ PAGE = """<!doctype html>
   <div class="capture-actions">
     <label class="capture-button">
       Chụp ảnh
-      <input id="imageInput" type="file" accept="image/*">
+      <input id="imageCameraInput" type="file" accept="image/*" capture="environment">
     </label>
     <label class="capture-button video">
       Quay video
-      <input id="videoInput" type="file" accept="video/*">
+      <input id="videoCameraInput" type="file" accept="video/*" capture="environment">
+    </label>
+    <label class="capture-button library">
+      Chọn ảnh / video từ thư viện
+      <input id="libraryInput" type="file" accept="image/*,video/*">
     </label>
   </div>
   <video id="videoPreview" controls playsinline></video>
@@ -1407,8 +1413,10 @@ PAGE = """<!doctype html>
   const search = document.getElementById("search");
   const driveExportPeopleList = document.getElementById("driveExportPeople");
   const driveExportSearch = document.getElementById("driveExportPeopleSearch");
-  const imageInput = document.getElementById("imageInput");
-  const videoInput = document.getElementById("videoInput");
+  const imageCameraInput = document.getElementById("imageCameraInput");
+  const videoCameraInput = document.getElementById("videoCameraInput");
+  const libraryInput = document.getElementById("libraryInput");
+  const fileInputs = [imageCameraInput, videoCameraInput, libraryInput].filter(Boolean);
   const imagePreview = document.getElementById("imagePreview");
   const videoPreview = document.getElementById("videoPreview");
   const submitButton = document.getElementById("submitButton");
@@ -1515,11 +1523,10 @@ PAGE = """<!doctype html>
   }
 
   function updateSubmitState() {
-    const imageFile = imageInput.files[0];
-    const videoFile = videoInput.files[0];
+    const hasInputFile = fileInputs.some(input => input.files && input.files[0]);
     const hasFile = Boolean(
       selectedFile &&
-      (imageFile || videoFile) &&
+      hasInputFile &&
       (selectedFile.type.startsWith("image/") || selectedFile.type.startsWith("video/"))
     );
     const selectedCount = selectedPersonIds.size;
@@ -1594,8 +1601,9 @@ PAGE = """<!doctype html>
       return;
     }
     selectedFile = file;
-    if (sourceInput === imageInput) videoInput.value = "";
-    else imageInput.value = "";
+    fileInputs.forEach(input => {
+      if (input !== sourceInput) input.value = "";
+    });
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = URL.createObjectURL(file);
     const isVideo = file.type.startsWith("video/");
@@ -1614,12 +1622,14 @@ PAGE = """<!doctype html>
     updateSubmitState();
   }
 
-  imageInput.addEventListener("change", () => setFile(imageInput.files[0], imageInput));
-  videoInput.addEventListener("change", () => setFile(videoInput.files[0], videoInput));
+  fileInputs.forEach(input => {
+    input.addEventListener("change", () => setFile(input.files[0], input));
+  });
   function resetAssignmentState() {
     selectedFile = null;
-    imageInput.value = "";
-    videoInput.value = "";
+    fileInputs.forEach(input => {
+      input.value = "";
+    });
     selectedPersonIds.clear();
     renderPeople();
     updateSelection();
@@ -1780,33 +1790,33 @@ PAGE = """<!doctype html>
   });
 
   async function compressImageFile(file, maxEdge = 1280, quality = 0.75) {
-  if (!file || !file.type.startsWith("image/")) return file;
-  const img = new Image();
-  const url = URL.createObjectURL(file);
-  try {
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
-      img.src = url;
-    });
-    const ratio = Math.min(1, maxEdge / Math.max(img.width, img.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * ratio));
-    canvas.height = Math.max(1, Math.round(img.height * ratio));
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise(resolve =>
-      canvas.toBlob(resolve, "image/jpeg", quality)
-    );
-    if (!blob || blob.size >= file.size) return file;
-    const baseName = (file.name || "photo").replace(/\.[^.]+$/, "");
-    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
-  } catch {
-    return file;
-  } finally {
-    URL.revokeObjectURL(url);
+    if (!file || !file.type.startsWith("image/")) return file;
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    try {
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = url;
+      });
+      const ratio = Math.min(1, maxEdge / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.width * ratio));
+      canvas.height = Math.max(1, Math.round(img.height * ratio));
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise(resolve =>
+        canvas.toBlob(resolve, "image/jpeg", quality)
+      );
+      if (!blob || blob.size >= file.size) return file;
+      const baseName = (file.name || "photo").replace(/\.[^.]+$/, "");
+      return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+    } catch {
+      return file;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
-}
   submitButton.addEventListener("click", async () => {
     if (!selectedFile || selectedPersonIds.size === 0 || isSaving) return;
     isSaving = true;
