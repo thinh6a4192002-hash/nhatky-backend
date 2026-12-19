@@ -1367,11 +1367,11 @@ PAGE = """<!doctype html>
   <div class="capture-actions">
     <label class="capture-button">
       Chụp ảnh
-      <input id="imageInput" type="file" accept="image/*" capture="environment">
+      <input id="imageInput" type="file" accept="image/*">
     </label>
     <label class="capture-button video">
       Quay video
-      <input id="videoInput" type="file" accept="video/*" capture="environment">
+      <input id="videoInput" type="file" accept="video/*">
     </label>
   </div>
   <video id="videoPreview" controls playsinline></video>
@@ -1779,6 +1779,34 @@ PAGE = """<!doctype html>
     });
   });
 
+  async function compressImageFile(file, maxEdge = 1280, quality = 0.75) {
+  if (!file || !file.type.startsWith("image/")) return file;
+  const img = new Image();
+  const url = URL.createObjectURL(file);
+  try {
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = url;
+    });
+    const ratio = Math.min(1, maxEdge / Math.max(img.width, img.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.width * ratio));
+    canvas.height = Math.max(1, Math.round(img.height * ratio));
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve =>
+      canvas.toBlob(resolve, "image/jpeg", quality)
+    );
+    if (!blob || blob.size >= file.size) return file;
+    const baseName = (file.name || "photo").replace(/\.[^.]+$/, "");
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+  } catch {
+    return file;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
   submitButton.addEventListener("click", async () => {
     if (!selectedFile || selectedPersonIds.size === 0 || isSaving) return;
     isSaving = true;
@@ -1786,8 +1814,9 @@ PAGE = """<!doctype html>
     updateSubmitState();
     status.textContent = "Đang lưu...";
     status.className = "muted";
+    const uploadFile = await compressImageFile(selectedFile);
     const formData = new FormData();
-    formData.append("media", selectedFile);
+    formData.append("media", uploadFile);
     selectedPersonIds.forEach(personId => formData.append("people", personId));
     try {
       const response = await fetch("/assign", { method: "POST", body: formData });
