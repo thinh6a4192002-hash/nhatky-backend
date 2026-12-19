@@ -13,13 +13,55 @@ ALL_STATUSES = [
     "Điều chuyển đơn vị",
 ]
 
+_PERSON_PROFILE_FIELDS = (
+    "nhap_ngu",
+    "cap_bac",
+    "chuc_vu",
+    "ngay_sinh",
+    "dan_toc",
+    "ton_giao",
+    "van_hoa",
+    "doan_dang",
+    "ho_ten_cha",
+    "ho_ten_me",
+    "dia_chi",
+    "ghi_chu",
+    "ngay_ve_don_vi",
+    "ngay_roi_don_vi",
+    "sdt",
+)
+
 
 def _clean_str(val):
     if val is None:
         return ""
     if isinstance(val, datetime.datetime):
         return val.strftime("%d/%m/%Y")
+    if isinstance(val, datetime.date):
+        return val.strftime("%d/%m/%Y")
     return " ".join(str(val).strip().split())
+
+
+def _normalize_date_key(val):
+    s = _clean_str(val)
+    if not s:
+        return ""
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(s, fmt).strftime("%d/%m/%Y")
+        except ValueError:
+            continue
+    return s.lower()
+
+
+def _normalize_phone_key(val):
+    s = _clean_str(val)
+    if not s:
+        return ""
+    digits = re.sub(r"\D+", "", s)
+    if digits.startswith("84") and len(digits) >= 10:
+        digits = "0" + digits[2:]
+    return digits or s.lower()
 
 
 def _is_stt_number(val):
@@ -86,12 +128,32 @@ def build_person_match_key(person):
     """Khóa nhận diện ổn định kể cả khi đổi Trung đội / Khẩu đội / Tiểu đội."""
     don_vi = _clean_str(person.get("don_vi")).lower()
     ho_ten = _clean_str(person.get("ho_ten")).lower()
-    ngay_sinh = _clean_str(person.get("ngay_sinh")).lower()
+    ngay_sinh = _normalize_date_key(person.get("ngay_sinh"))
     nhap_ngu = _clean_str(person.get("nhap_ngu")).lower()
-    sdt = _clean_str(person.get("sdt")).lower()
+    sdt = _normalize_phone_key(person.get("sdt"))
     if ngay_sinh or nhap_ngu or sdt:
         return (don_vi, ho_ten, ngay_sinh, nhap_ngu, sdt)
     return (don_vi, ho_ten)
+
+
+def _merge_duplicate_excel_items(existing, incoming):
+    merged = dict(existing)
+    for field in ("trung_doi", "khau_tieu_doi", "don_vi", "trang_thai", *_PERSON_PROFILE_FIELDS):
+        cur_val = _clean_str(merged.get(field))
+        new_val = _clean_str(incoming.get(field))
+        if not new_val:
+            continue
+        if field == "trung_doi" and new_val.casefold() == "cbộ" and cur_val:
+            continue
+        if field == "khau_tieu_doi" and "chưa rõ" in new_val.casefold() and cur_val:
+            continue
+        if not cur_val or field in ("trung_doi", "khau_tieu_doi", "trang_thai"):
+            merged[field] = new_val
+    merged["da_roi_don_vi"] = (
+        merged.get("trang_thai") in DEPARTED_STATUSES
+        or bool(_clean_str(merged.get("ngay_roi_don_vi")))
+    )
+    return merged
 
 
 def _find_header_and_columns(rows):
@@ -190,6 +252,7 @@ def parse_excel_personnel(file_path, default_unit="", unassigned_folder="cbộ")
             "departed": 0,
             "duplicate_names": [],
             "skipped_empty": 0,
+            "deduped_in_file": 0,
         }
 
     rows = list(target_ws.iter_rows(values_only=True))
@@ -250,6 +313,8 @@ def parse_excel_personnel(file_path, default_unit="", unassigned_folder="cbộ")
         chuc_vu = at("chuc_vu")
         ghi_chu = at("ghi_chu")
         ngay_roi = at("ngay_roi_don_vi")
+        ngay_sinh = _normalize_date_key(at("ngay_sinh"))
+        sdt = _normalize_phone_key(at("sdt"))
         trang_thai = infer_status_from_row(ghi_chu, ngay_roi)
         da_roi_don_vi = trang_thai in DEPARTED_STATUSES or bool(ngay_roi)
 
@@ -272,7 +337,7 @@ def parse_excel_personnel(file_path, default_unit="", unassigned_folder="cbộ")
             "nhap_ngu": at("nhap_ngu"),
             "cap_bac": cap_bac,
             "chuc_vu": chuc_vu,
-            "ngay_sinh": at("ngay_sinh"),
+            "ngay_sinh": ngay_sinh,
             "dan_toc": at("dan_toc"),
             "ton_giao": at("ton_giao"),
             "van_hoa": at("van_hoa"),
@@ -283,19 +348,33 @@ def parse_excel_personnel(file_path, default_unit="", unassigned_folder="cbộ")
             "ghi_chu": ghi_chu,
             "ngay_ve_don_vi": at("ngay_ve_don_vi"),
             "ngay_roi_don_vi": ngay_roi,
-            "sdt": at("sdt"),
+            "sdt": sdt,
             "trang_thai": trang_thai,
             "da_roi_don_vi": da_roi_don_vi,
         })
 
-    name_totals = {}
+    # Khử trùng lặp ngay trong cùng file Excel theo khóa nhận diện
+    deduped_items = []
+    index_by_key = {}
+    deduped_in_file = 0
     for item in raw_items:
+        key = build_person_match_key(item)
+        if key in index_by_key:
+            pos = index_by_key[key]
+            deduped_items[pos] = _merge_duplicate_excel_items(deduped_items[pos], item)
+            deduped_in_file += 1
+        else:
+            index_by_key[key] = len(deduped_items)
+            deduped_items.append(item)
+
+    name_totals = {}
+    for item in deduped_items:
         key = (item["don_vi"].lower(), item["ho_ten"].lower())
         name_totals[key] = name_totals.get(key, 0) + 1
 
     seen_index = {}
     duplicate_names = []
-    for item in raw_items:
+    for item in deduped_items:
         key = (item["don_vi"].lower(), item["ho_ten"].lower())
         is_dup = name_totals[key] > 1
         item["is_duplicate_name"] = is_dup
@@ -310,13 +389,14 @@ def parse_excel_personnel(file_path, default_unit="", unassigned_folder="cbộ")
             item["drive_folder_name"] = item["ho_ten"]
             item["display_label"] = item["ho_ten"]
 
-    active_count = sum(1 for x in raw_items if not x["da_roi_don_vi"])
-    departed_count = sum(1 for x in raw_items if x["da_roi_don_vi"])
+    active_count = sum(1 for x in deduped_items if not x["da_roi_don_vi"])
+    departed_count = sum(1 for x in deduped_items if x["da_roi_don_vi"])
 
-    return raw_items, {
-        "imported": len(raw_items),
+    return deduped_items, {
+        "imported": len(deduped_items),
         "active": active_count,
         "departed": departed_count,
         "duplicate_names": duplicate_names,
         "skipped_empty": skipped_empty,
+        "deduped_in_file": deduped_in_file,
     }
